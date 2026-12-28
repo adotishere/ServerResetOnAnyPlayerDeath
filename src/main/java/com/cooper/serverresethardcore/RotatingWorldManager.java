@@ -1,7 +1,6 @@
 package com.cooper.serverresethardcore;
 
 import com.cooper.serverresethardcore.mixin.MinecraftServerAccessor;
-import com.google.common.collect.ImmutableList;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderGetter;
 import net.minecraft.core.registries.Registries;
@@ -9,12 +8,10 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.Identifier;
 import net.minecraft.network.protocol.game.ClientboundGameEventPacket;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.PlayerSpawnFinder;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Relative;
 import net.minecraft.world.level.Level;
-import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.MultiNoiseBiomeSource;
 import net.minecraft.world.level.biome.MultiNoiseBiomeSourceParameterList;
@@ -25,23 +22,11 @@ import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.dimension.LevelStem;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
-import net.minecraft.core.BlockPos;
-import net.minecraft.world.level.ChunkPos;
-import net.minecraft.world.level.chunk.status.ChunkStatus;
-import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.Vec3;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.stream.Stream;
 
 public final class RotatingWorldManager {
     public enum WorldPart { OVERWORLD, NETHER, END }
@@ -87,19 +72,6 @@ public final class RotatingWorldManager {
         return ensureWorldSet(server, worldNumber, seed, seed, seed);
     }
 
-    static CompletableFuture<Void> pregenerateChunks(ServerLevel world, Vec3 spawnPos, int radius) {
-        BlockPos blockPos = BlockPos.containing(spawnPos);
-        int centerX = blockPos.getX() >> 4;
-        int centerZ = blockPos.getZ() >> 4;
-        List<CompletableFuture<?>> futures = new ArrayList<>();
-        for (int dx = -radius; dx <= radius; dx++) {
-            for (int dz = -radius; dz <= radius; dz++) {
-                futures.add(world.getChunkSource().getChunkFuture(centerX + dx, centerZ + dz, ChunkStatus.FULL, true));
-            }
-        }
-        return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]));
-    }
-
     static ServerLevel ensureOverworld(MinecraftServer server, int worldNumber, long seed) {
         return ensureWorld(server, worldNumber, seed, WorldPart.OVERWORLD);
     }
@@ -137,21 +109,7 @@ public final class RotatingWorldManager {
         }
         LevelStem stem = new LevelStem(dimensionType, generator);
         MinecraftServerAccessor accessor = (MinecraftServerAccessor) server;
-        ServerLevel created = new ServerLevel(
-                server,
-                accessor.serverResetHardcore$getExecutor(),
-                accessor.serverResetHardcore$getStorageSource(),
-                server.getWorldData().overworldData(),
-                key,
-                stem,
-                server.getWorldData().isDebugWorld(),
-                BiomeManager.obfuscateSeed(seed),
-                ImmutableList.of(),
-                // tickTime must be false: all levels share overworldData(), and the vanilla root
-                // overworld already advances its gameTime once per tick. Letting custom overworlds
-                // tick it too speeds up the client clock (gameTime drives ClientClockManager).
-                false
-        );
+        ServerLevel created = Minecraft26.create(server, key, stem, seed);
         accessor.serverResetHardcore$getLevels().put(key, created);
         created.getWorldBorder().setAbsoluteMaxSize(server.getAbsoluteMaxWorldSize());
         return created;
@@ -171,47 +129,6 @@ public final class RotatingWorldManager {
         String path = key.identifier().getPath();
         if (!path.startsWith("reset_")) return false;
         return !path.endsWith("_end");
-    }
-
-    public static BlockPos findSafeLandSpawn(ServerLevel world) {
-        try {
-            BlockPos naturalSpawn = world.getChunkSource().randomState().sampler().findSpawnPosition();
-            if (naturalSpawn != null) {
-                int cx = naturalSpawn.getX() >> 4;
-                int cz = naturalSpawn.getZ() >> 4;
-                for (int radius = 0; radius <= 16; radius++) {
-                    for (int dx = -radius; dx <= radius; dx++) {
-                        for (int dz = -radius; dz <= radius; dz++) {
-                            if (Math.abs(dx) == radius || Math.abs(dz) == radius) {
-                                ChunkPos candidate = new ChunkPos(cx + dx, cz + dz);
-                                world.getChunk(candidate.x(), candidate.z(), ChunkStatus.FULL, true);
-                                BlockPos safe = PlayerSpawnFinder.getSpawnPosInChunk(world, candidate);
-                                if (safe != null) {
-                                    return safe;
-                                }
-                            }
-                        }
-                    }
-                }
-                int y = world.getHeight(Heightmap.Types.WORLD_SURFACE, naturalSpawn.getX(), naturalSpawn.getZ());
-                return new BlockPos(naturalSpawn.getX(), Math.max(y, world.getMinY() + 64), naturalSpawn.getZ());
-            }
-        } catch (Exception e) {
-            ServerResetHardcore.LOGGER.warn("Failed to sample natural land spawn, falling back", e);
-        }
-        BlockPos fallback = world.getRespawnData().pos();
-        int y = world.getHeight(Heightmap.Types.WORLD_SURFACE, fallback.getX(), fallback.getZ());
-        return new BlockPos(fallback.getX(), Math.max(y, world.getMinY() + 64), fallback.getZ());
-    }
-
-    static CompletableFuture<Vec3> findSpawn(ServerLevel world) {
-        BlockPos landSpawn = findSafeLandSpawn(world);
-        return PlayerSpawnFinder.findSpawn(world, landSpawn);
-    }
-
-    static Vec3 getImmediateSafeSpawn(ServerLevel world) {
-        BlockPos safe = findSafeLandSpawn(world);
-        return Vec3.atCenterOf(safe);
     }
 
     static void teleport(ServerPlayer player, ServerLevel world, Vec3 spawn) {
@@ -252,29 +169,6 @@ public final class RotatingWorldManager {
             }
         } catch (Exception e) {
             ServerResetHardcore.LOGGER.error("Failed to clear weather on reset", e);
-        }
-    }
-
-    static void deleteWorldSet(MinecraftServer server, int worldNumber, Path worldFolder) throws IOException {
-        for (WorldPart part : WorldPart.values()) deleteWorld(server, keyFor(worldNumber, part), worldFolder);
-    }
-
-    private static void deleteWorld(MinecraftServer server, ResourceKey<Level> key, Path worldFolder) throws IOException {
-        unregisterSeed(key);
-        Map<ResourceKey<Level>, ServerLevel> levels = ((MinecraftServerAccessor) server).serverResetHardcore$getLevels();
-        ServerLevel old = levels.remove(key);
-        if (old != null) {
-            old.noSave = true;
-            old.close();
-        }
-        Path dimensionFolder = worldFolder.resolve("dimensions").resolve(key.identifier().getNamespace())
-                .resolve(key.identifier().getPath()).normalize();
-        if (!dimensionFolder.startsWith(worldFolder.resolve("dimensions").normalize())) {
-            throw new IOException("Refusing to delete an unsafe dimension path");
-        }
-        if (!Files.exists(dimensionFolder)) return;
-        try (Stream<Path> paths = Files.walk(dimensionFolder)) {
-            for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
         }
     }
 }

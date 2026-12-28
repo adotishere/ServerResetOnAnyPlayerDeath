@@ -18,6 +18,7 @@ public final class HardcoreConfig {
 
     public int allowedDeaths = 1;
     public int resetDelaySeconds = 5;
+    public int standbyGenerationDelaySeconds = 45;
     public boolean trackResets = true;
     public boolean requireConsoleConfirmation = false;
     public String motdText = "A new world awaits";
@@ -84,6 +85,7 @@ public final class HardcoreConfig {
     private void sanitize() {
         allowedDeaths = 1;
         resetDelaySeconds = Math.max(0, resetDelaySeconds);
+        standbyGenerationDelaySeconds = Math.max(0, standbyGenerationDelaySeconds);
         resetCount = Math.max(0, resetCount);
         deathsSinceLastReset = 0;
         if (motdText == null) motdText = "";
