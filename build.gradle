@@ -10,14 +10,28 @@ base {
     archivesName = project.archives_base_name
 }
 
+loom {
+    serverOnlyMinecraftJar()
+}
+
 repositories {
     mavenCentral()
 }
 
+// Compile the universal jar against 26.3. Pick matching Fabric API modules
+// for local development and the per-release rotation tests.
+def fabricVersions = [
+    '26.1': '0.145.1', '26.1.1': '0.145.4', '26.1.2': '0.155.5',
+    '26.2': '0.161.2', '26.3': '0.170.0',
+    '26.4': '0.169.4', '26.4.1': '0.170.1'
+]
+def fabricApi = findProperty('fabric_version') ?: "${fabricVersions[minecraft_version]}+${minecraft_version}"
+
 dependencies {
+    testImplementation "junit:junit:4.13.2"
     minecraft "com.mojang:minecraft:${project.minecraft_version}"
     implementation "net.fabricmc:fabric-loader:${project.loader_version}"
-    implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+    implementation "net.fabricmc.fabric-api:fabric-api:${fabricApi}"
 }
 
 processResources {
@@ -37,4 +51,21 @@ java {
 
 jar {
     from('LICENSE')
+}
+
+if (providers.gradleProperty('rotationTest').isPresent()) {
+    // Separate outputs prevent a test entrypoint from leaking into a release jar.
+    layout.buildDirectory.set(file("build/gametest-${minecraft_version}"))
+    sourceSets.main.java.srcDir('src/gametest/java')
+    loom.runs.server.runDir = "run/gametest-${minecraft_version}"
+    loom.runs.server.vmArg '-Xmx4G'
+    tasks.named('runServer') {
+        systemProperty 'fabric-api.gametest', 'true'
+    }
+    processResources.doLast {
+        def metadata = new File(destinationDir, 'fabric.mod.json')
+        def json = new groovy.json.JsonSlurper().parse(metadata)
+        json.entrypoints['fabric-gametest'] = ['com.cooper.serverresethardcore.RotationGameTest']
+        metadata.text = groovy.json.JsonOutput.toJson(json)
+    }
 }

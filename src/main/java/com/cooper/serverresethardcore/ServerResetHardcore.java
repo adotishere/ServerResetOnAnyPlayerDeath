@@ -43,10 +43,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 public final class ServerResetHardcore implements ModInitializer {
@@ -62,13 +60,12 @@ public final class ServerResetHardcore implements ModInitializer {
     private static boolean pendingConsoleConfirmation;
     private static long confirmationPromptAtTick = Long.MAX_VALUE;
     private static long rotateAtTick = Long.MAX_VALUE;
-    private static long cleanupAtTick = Long.MAX_VALUE;
-    private static int cleanupWorldNumber = -1;
-    private static int pendingPostResetWorldNumber = -1;
-    private static CompletableFuture<Vec3> standbySpawn;
-    private static CompletableFuture<Void> standbyChunksReady;
+    private static long standbyDue;
+    private static SpawnPreparation startup;
+    private static SpawnPreparation standby;
+    private static WorldRetirement retirement;
     private static volatile Vec3 activeSpawnPos;
-    private static volatile Vec3 standbySpawnPos;
+    private static final Set<UUID> waitingForSpawn = ConcurrentHashMap.newKeySet();
     private static Component triggeringDeathMessage;
     private static final Set<Long> USED_SEEDS = ConcurrentHashMap.newKeySet();
     private static final Set<UUID> PENDING_WIPES = ConcurrentHashMap.newKeySet();
@@ -105,30 +102,9 @@ public final class ServerResetHardcore implements ModInitializer {
         }
     }
 
-    private static void pregenerateStandbyWorld(MinecraftServer server, int worldNumber, long seed) {
-        try {
-            ServerLevel standby = RotatingWorldManager.ensureWorldSet(server, worldNumber, seed);
-            standbySpawnPos = null;
-            standbySpawn = RotatingWorldManager.findSpawn(standby);
-            standbyChunksReady = standbySpawn.thenCompose(spawn -> {
-                standbySpawnPos = spawn;
-                BlockPos spawnBlock = BlockPos.containing(spawn);
-                LevelData.RespawnData respawnData = LevelData.RespawnData.of(standby.dimension(), spawnBlock, 0.0F, 0.0F);
-                standby.setRespawnData(respawnData);
-                LOGGER.info("Standby world #{} safe land spawn at ({}, {}, {}). Pregenerating spawn chunks...",
-                        worldNumber, spawnBlock.getX(), spawnBlock.getY(), spawnBlock.getZ());
-                return RotatingWorldManager.pregenerateChunks(standby, spawn, 2);
-            });
-            standbyChunksReady.thenRun(() -> {
-                LOGGER.info("Standby world #{} spawn chunks pregenerated and ready.", worldNumber);
-            });
-        } catch (Exception e) {
-            LOGGER.error("Failed to pregenerate standby world #{}", worldNumber, e);
-        }
-    }
-
     @Override
     public void onInitialize() {
+        SpawnPreparation.registerTicket();
         preparePersistentDatapacks();
         config = HardcoreConfig.load(CONFIG_PATH, LOGGER);
         ensureUniqueSeeds(null);
@@ -138,23 +114,18 @@ public final class ServerResetHardcore implements ModInitializer {
             pendingConsoleConfirmation = false;
             confirmationPromptAtTick = Long.MAX_VALUE;
             rotateAtTick = Long.MAX_VALUE;
-            cleanupAtTick = Long.MAX_VALUE;
-            cleanupWorldNumber = -1;
-            pendingPostResetWorldNumber = -1;
-            USED_SEEDS.add(server.getWorldGenSettings().options().seed());
-            try {
-                ServerLevel active = RotatingWorldManager.ensureWorldSet(server, currentWorldNumber(), config.activeSeed);
-                BlockPos initialSpawn = RotatingWorldManager.findSafeLandSpawn(active);
-                setWorldSpawn(server, active, initialSpawn);
-                activeSpawnPos = Vec3.atCenterOf(initialSpawn);
-                RotatingWorldManager.findSpawn(active).thenAccept(pos -> {
-                    activeSpawnPos = pos;
-                    setWorldSpawn(server, active, BlockPos.containing(pos));
-                });
-                pregenerateStandbyWorld(server, currentWorldNumber() + 1, config.nextSeed);
-            } catch (RuntimeException e) {
-                LOGGER.error("Could not load the active or standby gameplay world", e);
-            }
+            standbyDue = server.getTickCount();
+            standby = null;
+            activeSpawnPos = null;
+            waitingForSpawn.clear();
+            retirement = new WorldRetirement(server);
+            ServerLevel active = RotatingWorldManager.ensureWorldSet(server, currentWorldNumber(), config.activeSeed);
+            startup = new SpawnPreparation(active, false);
+        });
+        ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+            if (startup != null) startup.close();
+            if (standby != null) standby.close();
+            if (retirement != null) retirement.close();
         });
         ServerTickEvents.END_SERVER_TICK.register(ServerResetHardcore::tick);
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> moveJoiningPlayer(handler.player, server));
@@ -257,90 +228,82 @@ public final class ServerResetHardcore implements ModInitializer {
         if (config.resetDelaySeconds > 0) {
             rotateAtTick = server.getTickCount() + (long) config.resetDelaySeconds * 20L;
             server.getPlayerList().broadcastSystemMessage(
-                    Component.literal("A fresh world opens in " + config.resetDelaySeconds + " second(s)."), false);
+                    Component.literal("Reset in " + config.resetDelaySeconds + " second(s), once spawn is ready."), false);
         } else {
             rotateAtTick = server.getTickCount();
         }
     }
 
     private static void tick(MinecraftServer server) {
-        if (pendingPostResetWorldNumber > 0) {
-            int num = pendingPostResetWorldNumber;
-            pendingPostResetWorldNumber = -1;
+        retirement.tick(server);
+        double mspt = server.getAverageTickTimeNanos() / 1_000_000.0;
+        if (startup != null) {
+            startup.tick(0); // Initial login routing must work even on an overloaded server.
+            if (startup.ready()) {
+                activeSpawnPos = Vec3.atBottomCenterOf(startup.spawn());
+                setWorldSpawn(server, startup.world, startup.spawn());
+                for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+                    if (waitingForSpawn.contains(player.getUUID())) {
+                        RotatingWorldManager.teleport(player, startup.world, activeSpawnPos);
+                    }
+                }
+                waitingForSpawn.clear();
+                startup.close();
+                startup = null;
+            }
+            if (!resetInProgress) return;
+        }
+        if (standby == null && GenerationPlan.shouldStart(server.getTickCount(), standbyDue, resetInProgress, mspt)) {
             try {
-                pregenerateStandbyWorld(server, num + 1, config.nextSeed);
-            } catch (Exception e) {
-                LOGGER.error("Could not complete post-reset next world pregeneration", e);
-            } finally {
-                resetInProgress = false;
-                triggeringDeathMessage = null;
+                int number = currentWorldNumber() + 1;
+                standby = new SpawnPreparation(RotatingWorldManager.ensureWorldSet(server, number, config.nextSeed), true);
+                LOGGER.info("Preparing standby world #{}", number);
+            } catch (RuntimeException e) {
+                preparationFailed(server, e);
+                return;
+            }
+        }
+        if (standby != null && !standby.ready()) {
+            try {
+                standby.tick(mspt);
+                if (standby.ready()) LOGGER.info("Standby spawn ready at {}", standby.spawn());
+            } catch (RuntimeException e) {
+                preparationFailed(server, e);
+                return;
             }
         }
         if (pendingConsoleConfirmation && server.getTickCount() >= confirmationPromptAtTick) {
             confirmationPromptAtTick = Long.MAX_VALUE;
             LOGGER.warn("Reset the world? [Y/n]");
         }
-        if (resetInProgress && !pendingConsoleConfirmation && server.getTickCount() >= rotateAtTick) {
+        if (resetInProgress && !pendingConsoleConfirmation && server.getTickCount() >= rotateAtTick
+                && startup == null && standby != null && standby.ready()) {
             rotateAtTick = Long.MAX_VALUE;
             activateStandbyWorld(server);
         }
-        if (cleanupWorldNumber < 0 || server.getTickCount() < cleanupAtTick) return;
-        int oldNumber = cleanupWorldNumber;
-        cleanupWorldNumber = -1;
-        cleanupAtTick = Long.MAX_VALUE;
-        try {
-            RotatingWorldManager.deleteWorldSet(server, oldNumber, resolveWorldPath());
-            LOGGER.warn("Deleted retired world set #{}", oldNumber);
-        } catch (Exception e) {
-            LOGGER.error("Players are safe in the new world, but old world cleanup failed", e);
+    }
+
+    private static void preparationFailed(MinecraftServer server, RuntimeException error) {
+        LOGGER.error("Standby preparation failed; keeping the current world", error);
+        if (standby != null) standby.close();
+        standby = null;
+        standbyDue = server.getTickCount() + 600L;
+        if (resetInProgress) {
+            resetInProgress = false;
+            pendingConsoleConfirmation = false;
+            rotateAtTick = Long.MAX_VALUE;
+            triggeringDeathMessage = null;
+            releaseHeldPlayers(server);
+            server.getPlayerList().broadcastSystemMessage(Component.literal("World preparation failed; the old world was kept."), false);
         }
     }
 
     private static void activateStandbyWorld(MinecraftServer server) {
         int oldNumber = currentWorldNumber();
         int newNumber = oldNumber + 1;
-        final ServerLevel newWorld;
-        try {
-            newWorld = RotatingWorldManager.ensureWorldSet(server, newNumber, config.nextSeed);
-        } catch (RuntimeException e) {
-            resetInProgress = false;
-            releaseHeldPlayers(server);
-            LOGGER.error("Could not open the standby world; the old world was kept", e);
-            server.getPlayerList().broadcastSystemMessage(Component.literal("World reset failed; the old world was kept."), false);
-            return;
-        }
-
-        if (standbySpawn != null && !standbySpawn.isDone()) {
-            try {
-                LOGGER.info("Waiting for standby world spawn calculation...");
-                standbySpawn.get(5, TimeUnit.SECONDS);
-            } catch (Exception e) {
-                LOGGER.warn("Timed out or interrupted waiting for standby spawn", e);
-            }
-        }
-        if (standbyChunksReady != null && !standbyChunksReady.isDone()) {
-            try {
-                LOGGER.info("Waiting for standby spawn chunk pregeneration...");
-                standbyChunksReady.get(5, TimeUnit.SECONDS);
-            } catch (Exception e) {
-                LOGGER.warn("Timed out or interrupted waiting for standby chunks", e);
-            }
-        }
-
-        BlockPos spawnBlock;
-        if (standbySpawnPos != null) {
-            spawnBlock = BlockPos.containing(standbySpawnPos);
-        } else if (standbySpawn != null && standbySpawn.isDone()) {
-            try {
-                spawnBlock = BlockPos.containing(standbySpawn.join());
-            } catch (Exception e) {
-                spawnBlock = RotatingWorldManager.findSafeLandSpawn(newWorld);
-            }
-        } else {
-            spawnBlock = RotatingWorldManager.findSafeLandSpawn(newWorld);
-        }
-        activeSpawnPos = Vec3.atCenterOf(spawnBlock);
-
+        ServerLevel newWorld = standby.world;
+        BlockPos spawnBlock = standby.spawn();
+        activeSpawnPos = Vec3.atBottomCenterOf(spawnBlock);
         setWorldSpawn(server, newWorld, spawnBlock);
 
         try {
@@ -384,10 +347,10 @@ public final class ServerResetHardcore implements ModInitializer {
             config.save(CONFIG_PATH, LOGGER);
             updateServerPropertiesMotd();
 
-            pendingPostResetWorldNumber = newNumber;
-
-            cleanupWorldNumber = oldNumber;
-            cleanupAtTick = server.getTickCount() + Math.max(100L, (long) config.resetDelaySeconds * 20L);
+            standby.close();
+            standby = null;
+            standbyDue = server.getTickCount() + 20L * config.standbyGenerationDelaySeconds;
+            retirement.enqueue(oldNumber, server.getTickCount() + Math.max(100L, 20L * config.resetDelaySeconds));
             LOGGER.warn("Players moved to world set #{}; old set retires in {} second(s)",
                     newNumber, Math.max(5, config.resetDelaySeconds));
             server.getPlayerList().broadcastSystemMessage(Component.literal("The fresh world is ready."), false);
@@ -475,14 +438,20 @@ public final class ServerResetHardcore implements ModInitializer {
         }
         ServerLevel active = server.getLevel(RotatingWorldManager.keyFor(currentWorldNumber()));
         if (active == null) return;
-        if (shouldWipe(player.getUUID())) {
+        boolean needsWipe = shouldWipe(player.getUUID());
+        if (needsWipe) {
             wipePlayer(player);
         }
         var dim = player.level().dimension();
+        if (startup != null && (needsWipe || !isDimensionInCurrentActiveSet(dim))) {
+            if (!needsWipe) wipePlayer(player);
+            waitingForSpawn.add(player.getUUID());
+            return;
+        }
         if (!isDimensionInCurrentActiveSet(dim)) {
             server.execute(() -> {
                 wipePlayer(player);
-                Vec3 spawn = activeSpawnPos != null ? activeSpawnPos : RotatingWorldManager.getImmediateSafeSpawn(active);
+                Vec3 spawn = activeSpawnPos;
                 RotatingWorldManager.teleport(player, active, spawn);
             });
         }
